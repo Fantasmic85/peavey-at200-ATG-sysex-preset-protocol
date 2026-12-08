@@ -1,0 +1,13 @@
+# Python & Build
+__pycache__/
+*.py[cod]
+build/
+dist/
+.venv/
+venv/
+*.spec~
+
+# Dados locais de utilizador e backups (mantém apenas data/models.json público)
+Python Settings Manager APP/backups/
+Python Settings Manager APP/data/*
+!Python Settings Manager APP/data/models.json

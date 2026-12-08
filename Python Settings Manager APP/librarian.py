@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-ATGMaster Controller — Librarian Module (librarian.py)
+ATG Master Controller — Librarian Module (librarian.py)
 Manages JSON storage, timestamped backups, shadow memory diff tracking,
 and preset renaming propagation.
 All comments, docstrings, and symbols are strictly in English.

@@ -1,5 +1,27 @@
 /*
-ATGMiniController
+ATGMiniV6
+
+Controla as funções MIDI da Peavry AT200
+
+Programar via porta micro USB com cabo custom + FTDI (ou Header 6 pinos interno)
+Placa Pro or ProMini 3.3V 8MHz
+Escolher porta COM
+Programar Normalmente
+
+// UPDATE LOGS /////////////////////////////////////////////////////////////////////////////////////////////
+
+Data 06/12/2026
+
+  Bugfixes
+  Handshake
+
+Data 27/10/2026
+  Versão de teste.
+  Não tem as funções custom Tuning e Custom Doubling (estas funções implicam mensagens longas SysEx e por isso são exclusivas da App)
+
+BUILD NOTES
+  R from 3V to 5din - 33 Ohm
+  R from TX to 5din - 10 Ohm (usar 33 Ohm)
 
 
 */
@@ -25,9 +47,8 @@ SSD1306AsciiAvrI2c oled;
 #define S4pin 5     // Left
 #define S5pin 7     // Cancel
 #define S6pin 6     // Ok
-#define Bat A0      // BAT level (voltage divider. Calibrate for your case)
-#define Fx A1       // Expression poedal wiper (Voltage divider mode V+ W 0V)
-                    // MIDI signal to TX
+#define Bat A0
+#define Fx A1
 
 enum swIndex {
   UP,    // 0 Left
@@ -78,7 +99,7 @@ const char listaTunings[13][7] = {
 
 // Modelos de Guitarras / Captadores modelados (11 opções)
 const char listaModels[11][7] = {
-  "Mod HB", "Vin HB", "MiniHB", "SBar  ", "CS HSH",
+  "Duncan", "PAF HB", "MiniHB", "P90   ", "MM HSH", 
   "Nas SC", "Cal SC", "LStick", "Acstic", "Bass  ", 
   "Jp HSH"
 };
@@ -201,12 +222,6 @@ void setup() {
     pinMode (btPin[i], INPUT_PULLUP);
   }
 
-  
-  pinMode (DN, INPUT_PULLUP);
-  pinMode (RG, INPUT_PULLUP);
-  pinMode (LF, INPUT_PULLUP);
-  pinMode (CL, INPUT_PULLUP);
-  pinMode (OK, INPUT_PULLUP);
 
   pinMode(Bat, INPUT);
   pinMode(Fx, INPUT);
@@ -246,17 +261,17 @@ void setup() {
     potMaxRaw = cal.maxRaw;
   }
 
-  // JANELA DE ESCUTA durante 2000
-  
-  unsigned long tempoLimite = millis() + 2000;
+// JANELA DE ESCUTA durante 2500 ms (cobre Uno, Nano New/Old Bootloader e Pro Mini)
+  unsigned long tempoLimite = millis() + 2500;
   boolean entrarSync = false;
 
   while (millis() < tempoLimite) {
     if (Serial.available()) {
-      // Se a app mandar o byte mágico 0x55 (ou 'S')
-      if (Serial.read() == 0x55) { 
+      byte cmd = Serial.read();
+      // Aceita 0xEC (ping seguro) ou 0x55 (compatibilidade)
+      if (cmd == 0xEC || cmd == 0x55) {
         entrarSync = true;
-        //break; // Sai do temporizador imediatamente!
+        break; // Entra imediatamente no ModoSync
       }
     }
   }
@@ -471,7 +486,6 @@ void Menu1() {
       switch (subMenu) {
         case 0:
           // Envia o parâmetro selecionado no menu Conf
-          Serial.println("val");
           enviarParametro(menuConf[M1]);
           break;
 
@@ -735,9 +749,6 @@ void desenharMenuXp(byte index) {
 
 void enviarParametro(Parametro &p) { // acho que preciso de indicar um índice nesta função para indicar a linha da matriz
   byte valorMIDI = p.val + p.midiOffset;
-  Serial.println(p.val);
-  Serial.println(p.midiOffset);
-  Serial.println(valorMIDI);
   controller(p.cc, valorMIDI);
 }
 
@@ -764,6 +775,12 @@ int readSerialTimeout(unsigned long timeoutMs = 1000) {
   return Serial.read();
 }
 
+void enviarAckStrapBox() {
+  // SysEx não-comercial (0x7D) "SB": ignorado pela guitarra, confirma ao PC
+  const byte ack[] = {0xF0, 0x7D, 0x53, 0x42, 0xF7};
+  Serial.write(ack, sizeof(ack));
+}
+
 // -----------------------------------------------------------------------------
 // MODO SYNC / SERVIÇO PC
 // -----------------------------------------------------------------------------
@@ -773,14 +790,21 @@ void ModoSync() {
   oled.setCursor(0, 0); oled.print(F("PC LINK"));
   oled.setCursor(0, 2); oled.print(F("CL: Exit"));
 
+  enviarAckStrapBox(); // Confirma imediatamente ao PC que entrou em ModoSync
+
   // Fica bloqueado neste ciclo até o utilizador pressionar o botão CL (Cancelar)
   while (digitalRead(btPin[CL]) == HIGH) {
 
     if (Serial.available()) {
       byte b = Serial.read();
 
+      // CASO 0: PING DE DETEÇÃO (0xEC) -> RESPONDE ACK AO PC (não envia à guitarra)
+      if (b == 0xEC) {
+        enviarAckStrapBox();
+      }
+
       // CASO 1: CABEÇALHO 0xEE -> INÍCIO DA SINCRONIZAÇÃO DA EEPROM
-      if (b == 0xEE) {
+      else if (b == 0xEE) {
         oled.clear();
         oled.setCursor(0, 0); oled.print(F("WRITING EEPROM"));
         oled.setCursor(0, 2); oled.print(F("Please wait..."));
@@ -824,26 +848,26 @@ void ModoSync() {
           oled.setCursor(0, 0); oled.print(F("EEPROM SYNC OK"));
           oled.setCursor(0, 2); oled.print(F("Ready to Play!"));
         }
-        
+
         delay(2000);
         oled.clear();
         oled.setCursor(0, 0); oled.print(F("PC LINK"));
         oled.setCursor(0, 2); oled.print(F("CL: Exit"));
       }
-        // 2. Comando 0xED: Atualizar 1 único nome (12 bytes: 0xED, Slot, 10 bytes texto)
+
+      // CASO 2: Comando 0xED -> Atualizar 1 único nome (0xED já foi lido; seguem-se slot + 10 chars)
       else if (b == 0xED) {
-        if (Serial.available() >= 12) {
-            Serial.read(); // Descarta o 0xED
-            byte slot = Serial.read(); // Lê o número do slot (0 a 63)
-            
-            // Cada nome ocupa 10 bytes na EEPROM (endereço = slot * 10)
-            int eepromAddr = slot * 10;
-            for (int i = 0; i < 10; i++) {
-                byte c = Serial.read();
-                EEPROM.update(eepromAddr + i, c);
-            }            
+        int slot = readSerialTimeout(500);
+        if (slot >= 0 && slot < 64) {
+          int eepromAddr = ADDR_PATCHES + (slot * 10);
+          for (int i = 0; i < 10; i++) {
+            int c = readSerialTimeout(500);
+            if (c < 0) break;
+            EEPROM.update(eepromAddr + i, (byte)c);
+          }
         }
       }
+
       // CASO 3: COMANDOS MIDI NORMAIS (Audition em tempo real ou Flash da Guitarra)
       else {
         // Retransmite imediatamente para o TX da guitarra!

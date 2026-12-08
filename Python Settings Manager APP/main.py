@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-ATGMaster Controller — Application Entry Point (main.py)
+ATG Master Controller — Application Entry Point (main.py)
 Initializes Qt application, establishes modular dependencies,
 and launches the main controller window.
 All comments, docstrings, and symbols are strictly in English.

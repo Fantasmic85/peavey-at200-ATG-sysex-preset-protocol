@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-ATGMaster Controller — UI Module (ui.py)
+ATG Master Controller — UI Module (ui.py)
 Desktop Graphical User Interface built with PyQt6.
 Faithful 1:1 replica of the original layout, modularized to use
 core, transport, and librarian components with zero linter warnings.
 All comments, docstrings, and symbols are strictly in English.
 """
 
+import copy
 import os
 from typing import Dict, Any
 
-from PyQt6.QtCore import Qt, QSize
+from PyQt6.QtCore import Qt, QSize, QTimer
 from PyQt6.QtGui import QIcon, QColor
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
@@ -35,7 +36,10 @@ from core import (
     BACKUPS_DIR,
     get_icon_path,
     midi_num_to_name,
-    build_sysex_preset_packet
+    build_sysex_preset_packet,
+    load_settings,
+    save_settings,
+    sanitize_ascii_name
 )
 from transport import HardwareTransport
 from librarian import PatchLibrarian
@@ -74,9 +78,61 @@ class SavePatchDialog(QDialog):
 
     def get_values(self) -> tuple[str, int]:
         """Returns sanitized name and target slot index."""
-        raw_name = self.edit_name.text().strip()
-        sanitized_name = raw_name[:18] if raw_name else "EMPTY"
+        sanitized_name = sanitize_ascii_name(self.edit_name.text(), max_len=18, fallback="EMPTY")
         return sanitized_name, self.combo_slot.currentIndex()
+
+class MidiConnectionDialog(QDialog):
+    """Prompts user when MIDI interface(s) exist but AT-200 does not respond to ping."""
+
+    RESULT_STANDALONE = 0
+    RESULT_SEND_ONLY = 1
+    RESULT_RETRY = 2
+
+    def __init__(self, parent: QWidget, midi_outs: list, preferred_out: str = "") -> None:
+        super().__init__(parent)
+        self.setWindowTitle("MIDI Interface Detected")
+        self.setFixedWidth(440)
+        self.choice = self.RESULT_STANDALONE
+
+        layout = QVBoxLayout(self)
+
+        lbl = QLabel(
+            "MIDI interface(s) detected, but the AT-200 did not respond.\n\n"
+            "• MIDI Controller (Send Only): use a 1-way MIDI cable (no guitar backup/recall).\n"
+            "• Retry: check if the guitar is powered on and try again.\n"
+            "• Standalone: continue offline."
+        )
+        lbl.setWordWrap(True)
+        layout.addWidget(lbl)
+
+        form = QFormLayout()
+        self.combo_out = QComboBox()
+        self.combo_out.addItems(midi_outs)
+        if preferred_out in midi_outs:
+            self.combo_out.setCurrentText(preferred_out)
+        form.addRow("MIDI Interface:", self.combo_out)
+        layout.addLayout(form)
+
+        btn_row = QHBoxLayout()
+        btn_send = QPushButton("MIDI Controller (Send Only)")
+        btn_retry = QPushButton("Retry")
+        btn_standalone = QPushButton("Standalone")
+
+        btn_send.clicked.connect(lambda: self._finish(self.RESULT_SEND_ONLY))
+        btn_retry.clicked.connect(lambda: self._finish(self.RESULT_RETRY))
+        btn_standalone.clicked.connect(lambda: self._finish(self.RESULT_STANDALONE))
+
+        btn_row.addWidget(btn_send)
+        btn_row.addWidget(btn_retry)
+        btn_row.addWidget(btn_standalone)
+        layout.addLayout(btn_row)
+
+    def _finish(self, result_code: int) -> None:
+        self.choice = result_code
+        self.accept()
+
+    def selected_port(self) -> str:
+        return self.combo_out.currentText()
 
 class AT200MainWindow(QWidget):
     """Main application window replicating the original AT-200 controller UI."""
@@ -86,20 +142,18 @@ class AT200MainWindow(QWidget):
         self.transport = transport
         self.librarian = librarian
 
-        self.setWindowTitle("ATGMaster Controller")
+        self.setWindowTitle("ATG Master Controller")
         self.resize(1380, 800)
 
         self.is_loading_ui: bool = False
         self.current_slot: int = 0
+        self.settings: Dict[str, Any] = load_settings()
 
         self.init_ui()
-        self.detect_hardware()
-
-        # Só corre o retrieve se a guitarra estiver fisicamente ligada e a responder
-        if self.transport.conn_type == CONN_MIDI_IFACE and getattr(self.transport, "guitar_online", False):
-            self.auto_recall_guitar_presets()
-
         self.patch_list.setCurrentRow(0)
+
+        # Corre a deteção logo após a janela abrir (evita popups antes da janela existir)
+        QTimer.singleShot(0, self.startup_connect)
 
     # --------------------------------------------------------------------------
     # UI CONSTRUCTION
@@ -165,14 +219,14 @@ class AT200MainWindow(QWidget):
         btn_box.addWidget(self.btn_clear)
         left_panel.addLayout(btn_box)
 
-        box_panic = QGroupBox("Default Patch")
-        v_panic = QVBoxLayout(box_panic)
+        self.box_panic = QGroupBox("Default Patch")
+        v_panic = QVBoxLayout(self.box_panic)
         v_panic.setContentsMargins(6, 6, 6, 6)
         self.combo_default_patch = QComboBox()
         self.update_default_patch_combo()
         self.combo_default_patch.currentIndexChanged.connect(self.on_default_patch_selected)
         v_panic.addWidget(self.combo_default_patch)
-        left_panel.addWidget(box_panic)
+        left_panel.addWidget(self.box_panic)
 
         self.txt_notes = QTextEdit()
         self.txt_notes.setPlaceholderText("Patch notes...")
@@ -531,6 +585,40 @@ class AT200MainWindow(QWidget):
             self.piezo_labels.append(lbl_db)
 
         layout.addWidget(grp_piezo)
+
+        # Hardware Connection & Interface Options
+        grp_conn = QGroupBox("Hardware Connection & Options")
+        grid_conn = QGridLayout(grp_conn)
+        grid_conn.setVerticalSpacing(8)
+        grid_conn.setHorizontalSpacing(10)
+
+        grid_conn.addWidget(QLabel("MIDI Output:"), 0, 0)
+        self.combo_midi_out = QComboBox()
+        grid_conn.addWidget(self.combo_midi_out, 0, 1, 1, 2)
+
+        grid_conn.addWidget(QLabel("MIDI Input:"), 1, 0)
+        self.combo_midi_in = QComboBox()
+        grid_conn.addWidget(self.combo_midi_in, 1, 1, 1, 2)
+
+        h_conn_btns = QHBoxLayout()
+        self.btn_conn_midi = QPushButton("Connect MIDI")
+        self.btn_conn_send_only = QPushButton("Send Only")
+        self.btn_auto_detect = QPushButton("Auto Detect")
+
+        self.btn_conn_midi.clicked.connect(lambda: self.on_manual_connect_midi(send_only=False))
+        self.btn_conn_send_only.clicked.connect(lambda: self.on_manual_connect_midi(send_only=True))
+        self.btn_auto_detect.clicked.connect(self.on_manual_auto_detect)
+
+        h_conn_btns.addWidget(self.btn_conn_midi)
+        h_conn_btns.addWidget(self.btn_conn_send_only)
+        h_conn_btns.addWidget(self.btn_auto_detect)
+        grid_conn.addLayout(h_conn_btns, 2, 0, 1, 3)
+
+        self.chk_show_strapbox = QCheckBox("Show StrapBox Groups Panel")
+        self.chk_show_strapbox.toggled.connect(self.on_toggle_strapbox_panel)
+        grid_conn.addWidget(self.chk_show_strapbox, 3, 0, 1, 3)
+
+        layout.addWidget(grp_conn)
         layout.addStretch()
 
     # --------------------------------------------------------------------------
@@ -538,7 +626,13 @@ class AT200MainWindow(QWidget):
     # --------------------------------------------------------------------------
     def build_groups_panel(self, parent_layout: QHBoxLayout) -> None:
         panel = QVBoxLayout()
-        panel.addWidget(QLabel("<b>Performance Groups:</b>"))
+
+        # Contentor exclusivo da StrapBox (fica oculto por omissão até detetar/ativar)
+        self.strapbox_panel = QWidget()
+        v_sb = QVBoxLayout(self.strapbox_panel)
+        v_sb.setContentsMargins(0, 0, 0, 0)
+
+        v_sb.addWidget(QLabel("<b>Performance Groups:</b>"))
 
         self.group_list = QListWidget()
         self.group_list.setFixedWidth(230)
@@ -556,7 +650,7 @@ class AT200MainWindow(QWidget):
                 item.flags() | Qt.ItemFlag.ItemIsEditable | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
             )
             self.group_list.addItem(item)
-        panel.addWidget(self.group_list)
+        v_sb.addWidget(self.group_list)
 
         grp_slots = QGroupBox("Group Directional Shortcuts")
         grp_slots.setFixedWidth(230)
@@ -574,9 +668,9 @@ class AT200MainWindow(QWidget):
             h.addWidget(btn_load)
             v_slots.addLayout(h)
             self.slot_buttons.append(btn_load)
-        panel.addWidget(grp_slots)
+        v_sb.addWidget(grp_slots)
 
-        panel.addStretch()
+        panel.addWidget(self.strapbox_panel)
 
         # Backup and Hardware Panel
         grp_backups = QGroupBox("Backups & Hardware")
@@ -617,14 +711,163 @@ class AT200MainWindow(QWidget):
 
         parent_layout.addLayout(panel)
         self.group_list.setCurrentRow(0)
+        self.apply_strapbox_visibility()
 
     # --------------------------------------------------------------------------
     # HARDWARE DETECTION & LIVE STATUS
     # --------------------------------------------------------------------------
+    def startup_connect(self) -> None:
+        """Runs initial hardware detection after the main window is shown."""
+        self.detect_hardware()
+
+        if self.transport.conn_type == CONN_MIDI_IFACE and self.transport.guitar_online:
+            self.auto_recall_guitar_presets()
+        elif self.transport.conn_type == CONN_STANDALONE and self.transport.available_midi_outs:
+            self.prompt_midi_fallback()
+
     def detect_hardware(self) -> None:
-        _, msg, color = self.transport.detect_hardware()
-        self.lbl_status.setText(msg)
-        self.lbl_status.setStyleSheet(f"color: {color}; font-weight: bold; padding: 2px;")
+        pref_out = self.settings.get("preferred_midi_out", "")
+        pref_in = self.settings.get("preferred_midi_in", "")
+        self.transport.detect_hardware(preferred_out=pref_out, preferred_in=pref_in)
+        self.refresh_hardware_ui_state()
+
+    def prompt_midi_fallback(self) -> None:
+        """Asks user how to proceed when MIDI ports exist but guitar did not answer ping."""
+        pref_out = self.settings.get("preferred_midi_out", "")
+
+        while True:
+            dialog = MidiConnectionDialog(self, self.transport.available_midi_outs, pref_out)
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                self.transport.close()
+                self.refresh_hardware_ui_state()
+                return
+
+            chosen_out = dialog.selected_port()
+            pref_out = chosen_out
+
+            if dialog.choice == MidiConnectionDialog.RESULT_SEND_ONLY:
+                self.transport.connect_midi(chosen_out, send_only=True)
+                self.settings["preferred_midi_out"] = chosen_out
+                save_settings(self.settings)
+                self.refresh_hardware_ui_state()
+                return
+
+            if dialog.choice == MidiConnectionDialog.RESULT_RETRY:
+                self.transport.connect_midi(chosen_out, send_only=False)
+                if self.transport.guitar_online:
+                    self.settings["preferred_midi_out"] = chosen_out
+                    self.settings["preferred_midi_in"] = self.transport.selected_midi_in or ""
+                    save_settings(self.settings)
+                    self.refresh_hardware_ui_state()
+                    self.auto_recall_guitar_presets()
+                    return
+                # Still offline — close and ask again
+                self.transport.close()
+                self.refresh_hardware_ui_state()
+                continue
+
+            # RESULT_STANDALONE
+            self.transport.close()
+            self.refresh_hardware_ui_state()
+            return
+
+    def refresh_hardware_ui_state(self) -> None:
+        """Updates status label, StrapBox visibility, and bidirectional-only controls."""
+        self.lbl_status.setText(self.transport.status_message)
+        self.lbl_status.setStyleSheet(
+            f"color: {self.transport.status_color}; font-weight: bold; padding: 2px;"
+        )
+
+        # Backup Guitar (Recall) requires bidirectional MIDI
+        can_recall = (
+            self.transport.conn_type == CONN_MIDI_IFACE
+            and getattr(self.transport, "guitar_online", False)
+        )
+        if hasattr(self, "btn_backup_gtr"):
+            self.btn_backup_gtr.setEnabled(can_recall)
+            if can_recall:
+                self.btn_backup_gtr.setToolTip("Dump all 64 presets from the AT-200")
+            else:
+                self.btn_backup_gtr.setToolTip("Requires bidirectional MIDI connection")
+
+        # Auto-unlock StrapBox panel if detected for the first time
+        if self.transport.conn_type == CONN_ARDUINO and not self.settings.get("has_strapbox", False):
+            self.settings["has_strapbox"] = True
+            save_settings(self.settings)
+
+        if hasattr(self, "apply_strapbox_visibility"):
+            self.apply_strapbox_visibility()
+
+        if hasattr(self, "refresh_midi_port_selectors"):
+            self.refresh_midi_port_selectors()
+
+    def apply_strapbox_visibility(self) -> None:
+        """Shows or hides StrapBox-specific UI panels based on settings."""
+        visible = bool(self.settings.get("has_strapbox", False))
+        if hasattr(self, "strapbox_panel"):
+            self.strapbox_panel.setVisible(visible)
+        if hasattr(self, "box_panic"):
+            self.box_panic.setVisible(visible)
+        if hasattr(self, "chk_show_strapbox"):
+            self.chk_show_strapbox.blockSignals(True)
+            self.chk_show_strapbox.setChecked(visible)
+            self.chk_show_strapbox.blockSignals(False)
+
+    def on_toggle_strapbox_panel(self, checked: bool) -> None:
+        self.settings["has_strapbox"] = bool(checked)
+        save_settings(self.settings)
+        self.apply_strapbox_visibility()
+
+    def refresh_midi_port_selectors(self) -> None:
+        """Populates MIDI Output/Input dropdowns in Global Parameters."""
+        if not hasattr(self, "combo_midi_out"):
+            return
+
+        outs, ins = self.transport.get_midi_ports()
+        self.transport.available_midi_outs = outs
+        self.transport.available_midi_ins = ins
+
+        self.combo_midi_out.blockSignals(True)
+        self.combo_midi_out.clear()
+        self.combo_midi_out.addItems(outs if outs else ["(No MIDI Outputs)"])
+        target_out = self.transport.selected_midi_out or self.settings.get("preferred_midi_out", "")
+        if target_out in outs:
+            self.combo_midi_out.setCurrentText(target_out)
+        self.combo_midi_out.setEnabled(bool(outs))
+        self.combo_midi_out.blockSignals(False)
+
+        self.combo_midi_in.blockSignals(True)
+        self.combo_midi_in.clear()
+        self.combo_midi_in.addItem("Auto")
+        self.combo_midi_in.addItems(ins)
+        target_in = self.transport.selected_midi_in or self.settings.get("preferred_midi_in", "")
+        if target_in in ins:
+            self.combo_midi_in.setCurrentText(target_in)
+        self.combo_midi_in.setEnabled(bool(outs))
+        self.combo_midi_in.blockSignals(False)
+
+        self.btn_conn_midi.setEnabled(bool(outs))
+        self.btn_conn_send_only.setEnabled(bool(outs))
+
+    def on_manual_connect_midi(self, send_only: bool) -> None:
+        if not self.transport.available_midi_outs:
+            return
+        out_port = self.combo_midi_out.currentText()
+        in_choice = self.combo_midi_in.currentText()
+        in_port = None if in_choice == "Auto" else in_choice
+
+        self.transport.connect_midi(out_port, in_port=in_port, send_only=send_only)
+        self.settings["preferred_midi_out"] = out_port
+        self.settings["preferred_midi_in"] = "" if send_only else (self.transport.selected_midi_in or "")
+        save_settings(self.settings)
+
+        self.refresh_hardware_ui_state()
+        if not send_only and self.transport.guitar_online:
+            self.auto_recall_guitar_presets()
+
+    def on_manual_auto_detect(self) -> None:
+        self.startup_connect()
+
 
     # --------------------------------------------------------------------------
     # TUNING & DOUBLING CONTROLS
@@ -741,7 +984,7 @@ class AT200MainWindow(QWidget):
         else:
             pickup_options = [
                 ("2P3", 0, "Neck"),
-                ("2P2", 2, "Both (N + B)"),
+                ("2P2", 2, "Neck + Bridge"),
                 ("2P1", 4, "Bridge")
             ]
 
@@ -1053,6 +1296,7 @@ class AT200MainWindow(QWidget):
                 | Qt.ItemFlag.ItemIsSelectable
             )
             item.setData(Qt.ItemDataRole.UserRole, name)
+            item.setData(Qt.ItemDataRole.UserRole + 1, i)
             self.patch_list.addItem(item)
         self.patch_list.blockSignals(False)
 
@@ -1067,7 +1311,7 @@ class AT200MainWindow(QWidget):
         else:
             new_name = full_text
 
-        new_name = new_name[:18] if new_name else "EMPTY"
+        new_name = sanitize_ascii_name(new_name, max_len=18, fallback="EMPTY")
         row = self.patch_list.row(item)
         if not (0 <= row < 64):
             return
@@ -1085,26 +1329,24 @@ class AT200MainWindow(QWidget):
             self.update_working_name_display(row, new_name)
 
     def on_patch_rows_moved(self, *args: Any) -> None:
-        new_data = []
-        for i in range(self.patch_list.count()):
-            it = self.patch_list.item(i)
+        new_patches = []
+        new_guitar_patches = []
+        for row in range(self.patch_list.count()):
+            it = self.patch_list.item(row)
             if it is None:
                 continue
-            name = it.data(Qt.ItemDataRole.UserRole)
-            matched = next((p for p in self.librarian.patches if p["name"] == name), None)
-            if matched:
-                new_data.append(matched)
-            else:
-                new_data.append({
-                    "name": name, "model": 0, "pickup": 0, "capo": 0, "pitch_shift": 0,
-                    "tuning": 0, "double": 0, "gate": 0, "solid_tune": True,
-                    "custom_tuning": [0] * 6, "custom_doubling": [0] * 6, "notes": ""
-                })
+            orig_idx = it.data(Qt.ItemDataRole.UserRole + 1)
+            if isinstance(orig_idx, int) and 0 <= orig_idx < 64:
+                new_patches.append(copy.deepcopy(self.librarian.patches[orig_idx]))
+                new_guitar_patches.append(copy.deepcopy(self.librarian.guitar_patches[orig_idx]))
 
-        self.librarian.patches = new_data
-        self.librarian.save_all()
-        self.populate_patch_list()
-        self.update_group_slot_labels()
+        if len(new_patches) == 64:
+            self.librarian.patches = new_patches
+            self.librarian.guitar_patches = new_guitar_patches
+            self.librarian.save_all()
+            self.populate_patch_list()
+            self.update_default_patch_combo()
+            self.update_group_slot_labels()
 
     def on_patch_selected(self, row: int) -> None:
         """Handles slot selection with conflict resolution for divergent (Blue) patches."""
@@ -1264,7 +1506,7 @@ class AT200MainWindow(QWidget):
     def on_group_item_renamed(self, item: QListWidgetItem) -> None:
         full_text = item.text().strip()
         new_name = full_text.split(":", 1)[1].strip() if ":" in full_text else full_text
-        new_name = new_name[:10] if new_name else "GROUP"
+        new_name = sanitize_ascii_name(new_name, max_len=10, fallback="GROUP")
 
         row = self.group_list.row(item)
         if not (0 <= row < 10):
@@ -1360,10 +1602,10 @@ class AT200MainWindow(QWidget):
 
     def on_backup_guitar(self) -> None:
         """Faz o dump completo dos 64 presets da guitarra física e guarda em JSON."""
-        if self.transport.conn_type != CONN_MIDI_IFACE:
+        if self.transport.conn_type != CONN_MIDI_IFACE or not getattr(self.transport, "guitar_online", False):
             QMessageBox.warning(
                 self, "Backup Guitar",
-                "Guitar backup is only available with native MIDI Interface connection.\n(Arduino connection is transmit-only)."
+                "Guitar backup requires a bidirectional MIDI connection with the AT-200 online."
             )
             return
 
@@ -1381,22 +1623,23 @@ class AT200MainWindow(QWidget):
         progress.setMinimumDuration(0)
         progress.setValue(0)
 
-        def on_step(current: int, total: int):
+        def on_step(current: int, total: int) -> bool:
+            if progress.wasCanceled():
+                return False
             progress.setValue(current)
             progress.setLabelText(f"Reading preset {current:02d} of {total:02d} from AT-200...")
             from PyQt6.QtCore import QCoreApplication
             QCoreApplication.processEvents()
+            return not progress.wasCanceled()
 
         try:
             recalled = self.transport.recall_all_presets_from_guitar(progress_callback=on_step)
             progress.close()
 
             if len(recalled) == 64:
-                # Atualiza a memória shadow da guitarra
                 for i in range(64):
                     self.librarian.update_guitar_patch(i, recalled[i])
 
-                # Guarda ficheiro timestamped na pasta backups
                 import json
                 from datetime import datetime
                 timestamp = datetime.now().strftime("%Y-%m-%d_%H%M%S")
@@ -1426,7 +1669,7 @@ class AT200MainWindow(QWidget):
         if self.transport.conn_type != CONN_MIDI_IFACE:
             QMessageBox.warning(
                 self, "Connection Error",
-                "Flashing directly to guitar requires native MIDI connection."
+                "Flashing directly to guitar requires a MIDI connection."
             )
             return
 
@@ -1456,24 +1699,25 @@ class AT200MainWindow(QWidget):
             if reply != QMessageBox.StandardButton.Yes:
                 return
 
-            # Barra de progresso para a gravação
             progress = QProgressDialog("Flashing presets to guitar...", "Cancel", 0, 64, self)
             progress.setWindowTitle("Hardware Flash")
             progress.setWindowModality(Qt.WindowModality.WindowModal)
             progress.setMinimumDuration(0)
             progress.setValue(0)
 
-            def on_step(current: int, total: int):
+            def on_step(current: int, total: int) -> bool:
+                if progress.wasCanceled():
+                    return False
                 progress.setValue(current)
                 progress.setLabelText(f"Flashing preset {current:02d} of {total:02d} to flash...")
                 from PyQt6.QtCore import QCoreApplication
                 QCoreApplication.processEvents()
+                return not progress.wasCanceled()
 
             success = self.transport.upload_all_presets_to_guitar(patches_to_send, progress_callback=on_step)
             progress.close()
 
             if success:
-                # Atualiza a memória shadow da guitarra
                 for i in range(64):
                     self.librarian.update_guitar_patch(i, patches_to_send[i])
 
@@ -1481,10 +1725,10 @@ class AT200MainWindow(QWidget):
                 self.populate_patch_list()
                 QMessageBox.information(
                     self, "Flash Complete",
-                    f"Successfully flashed 64 presets from backup to guitar!"
+                    "Successfully flashed 64 presets from backup to guitar!"
                 )
             else:
-                QMessageBox.critical(self, "Flash Failed", "Failed to communicate with guitar flash memory.")
+                QMessageBox.warning(self, "Flash Interrupted", "Flash cancelled or failed to communicate with guitar.")
 
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to flash backup: {e}")
@@ -1514,29 +1758,33 @@ class AT200MainWindow(QWidget):
                 progress.setMinimumDuration(0)
                 progress.setValue(0)
 
-                def on_step(current: int, total: int):
+                def on_step(current: int, total: int) -> bool:
+                    if progress.wasCanceled():
+                        return False
                     progress.setValue(current)
                     progress.setLabelText(f"Writing preset {current:02d} of {total:02d}...")
                     from PyQt6.QtCore import QCoreApplication
                     QCoreApplication.processEvents()
+                    return not progress.wasCanceled()
 
                 success = self.transport.upload_all_presets_to_guitar(self.librarian.patches, progress_callback=on_step)
                 progress.close()
 
                 if not success:
-                    QMessageBox.critical(self, "Upload Error", "Failed to upload presets to guitar flash.")
+                    QMessageBox.warning(self, "Upload Interrupted", "Upload cancelled or failed to write presets.")
                     return
 
             # 2. Modo Arduino StrapBox (Sincroniza a EEPROM)
             elif self.transport.conn_type == CONN_ARDUINO:
                 self.transport.sync_strapbox_eeprom(self.librarian.patches, self.librarian.groups, index_map)
 
-            # Envia PC para o preset inicial
-            def_val = self.librarian.groups[0].get("default_patch", 0)
-            initial_slot = def_val if isinstance(def_val, int) else index_map.get(str(def_val).lower(), 0)
+            if self.settings.get("has_strapbox", False):
+                def_val = self.librarian.groups[0].get("default_patch", 0)
+                initial_slot = def_val if isinstance(def_val, int) else index_map.get(str(def_val).lower(), 0)
+            else:
+                initial_slot = self.current_slot
             self.transport.send_pc(initial_slot)
 
-            # Sincroniza a lista e as bolinhas verdes
             self.librarian.sync_all_guitar_patches()
             self.populate_patch_list()
             self.patch_list.setCurrentRow(self.current_slot)
@@ -1557,27 +1805,26 @@ class AT200MainWindow(QWidget):
         progress.setMinimumDuration(0)
         progress.setValue(0)
 
-        def on_step(current: int, total: int):
+        def on_step(current: int, total: int) -> bool:
+            if progress.wasCanceled():
+                return False
             progress.setValue(current)
             progress.setLabelText(f"Receiving preset {current:02d} of {total:02d} from AT-200...")
             from PyQt6.QtCore import QCoreApplication
             QCoreApplication.processEvents()
+            return not progress.wasCanceled()
 
         try:
-            # 1. Recebe e descompacta os 64 presets
             recalled = self.transport.recall_all_presets_from_guitar(progress_callback=on_step)
-            
-            # 2. Carrega para a lista temporária em RAM (guitar_patches)
+
             if len(recalled) == 64:
                 for i in range(64):
                     self.librarian.update_guitar_patch(i, recalled[i])
-                
-                self.lbl_status.setText("MIDI Connected")
-                self.lbl_status.setStyleSheet("color: #2ecc71; font-weight: bold; padding: 2px;")
+
+                self.refresh_hardware_ui_state()
         except Exception as e:
             print(f"[UI] Warning during startup recall: {e}")
         finally:
             progress.close()
 
-        # 3. Recalcula a lista na UI: os que forem iguais ficam Verdes, os que divergirem ficam Azuis
         self.populate_patch_list()

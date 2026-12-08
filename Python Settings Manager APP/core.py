@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-ATGMaster Controller — Core Module (core.py)
+ATG Master Controller — Core Module (core.py)
 Hardware bitstream engine, Q1.23 mathematics, checksum serialization,
 lookup tables, and portable filesystem definitions.
 All comments, docstrings, and symbols are strictly in English.
@@ -10,6 +10,8 @@ All comments, docstrings, and symbols are strictly in English.
 import os
 import sys
 import math
+import json
+import unicodedata
 from typing import List, Dict, Any, Tuple
 
 # ==============================================================================
@@ -18,10 +20,14 @@ from typing import List, Dict, Any, Tuple
 def get_base_dir() -> str:
     """
     Returns the portable working directory where user data and backups live.
-    When frozen with PyInstaller, returns the folder containing the executable.
+    When frozen with PyInstaller, returns the folder containing the executable
+    (or the folder beside the .app bundle on macOS).
     """
     if getattr(sys, "frozen", False):
-        return os.path.dirname(os.path.abspath(sys.executable))
+        exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+        if sys.platform == "darwin" and exe_dir.endswith(".app/Contents/MacOS"):
+            return os.path.dirname(os.path.dirname(os.path.dirname(exe_dir)))
+        return exe_dir
     return os.path.dirname(os.path.abspath(__file__))
 
 
@@ -42,9 +48,12 @@ RESOURCE_DIR = get_resource_dir()
 DATA_DIR = os.path.join(BASE_DIR, "data")
 BACKUPS_DIR = os.path.join(BASE_DIR, "backups")
 ICONS_DIR = os.path.join(RESOURCE_DIR, "icons")
+CUSTOM_ICONS_DIR = os.path.join(DATA_DIR, "icons")
 
 PATCHES_FILE = os.path.join(DATA_DIR, "patches.json")
 GROUPS_FILE = os.path.join(DATA_DIR, "groups.json")
+MODELS_FILE = os.path.join(DATA_DIR, "models.json")
+SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
 
 
 def ensure_directories() -> None:
@@ -54,7 +63,10 @@ def ensure_directories() -> None:
 
 
 def get_icon_path(name: str) -> str:
-    """Returns absolute path to an icon file."""
+    """Returns absolute path to an icon file, preferring data/icons/ overrides."""
+    custom_path = os.path.join(CUSTOM_ICONS_DIR, f"{name}.png")
+    if os.path.exists(custom_path):
+        return custom_path
     return os.path.join(ICONS_DIR, f"{name}.png")
 
 
@@ -69,20 +81,98 @@ CONN_MIDI_IFACE = "MIDI_IFACE"
 # DATA TABLES & CONSTANTS
 # ==============================================================================
 GUITAR_MODELS_13: List[Dict[str, Any]] = [
-    {"name": "ModHB",   "icon": "ModHB",  "type": "2P", "cc14": 0,  "cc22": None},
-    {"name": "VinHB",   "icon": "VinHB",  "type": "2P", "cc14": 1,  "cc22": None},
-    {"name": "MiniHB",  "icon": "MiniHB", "type": "2P", "cc14": 2,  "cc22": None},
-    {"name": "SBar",    "icon": "SBar",   "type": "2P", "cc14": 3,  "cc22": None},
-    {"name": "CstHSH",  "icon": "CstHSH", "type": "3P", "cc14": 4,  "cc22": None},
-    {"name": "NasSC",   "icon": "NasSC",  "type": "2P", "cc14": 5,  "cc22": None},
-    {"name": "CalSC",   "icon": "CalSC",  "type": "3P", "cc14": 6,  "cc22": None},
-    {"name": "LStick",  "icon": "LStick", "type": "2P", "cc14": 7,  "cc22": None},
-    {"name": "JPHSH",   "icon": "JPHSH",  "type": "3P", "cc14": 10, "cc22": None},
-    {"name": "Bass",    "icon": "Bass",   "type": "2P", "cc14": 9,  "cc22": None},
-    {"name": "FSt",     "icon": "FSt",    "type": "AC", "cc14": 8,  "cc22": 0},
-    {"name": "OM",      "icon": "OM",     "type": "AC", "cc14": 8,  "cc22": 2},
-    {"name": "Drn",     "icon": "Drn",    "type": "AC", "cc14": 8,  "cc22": 4},
+    {"name": "Model 1",  "icon": "Icon1",  "type": "2P", "cc14": 0,  "cc22": None},
+    {"name": "Model 2",  "icon": "Icon2",  "type": "2P", "cc14": 1,  "cc22": None},
+    {"name": "Model 3",  "icon": "Icon3",  "type": "2P", "cc14": 2,  "cc22": None},
+    {"name": "Model 4",  "icon": "Icon4",  "type": "2P", "cc14": 3,  "cc22": None},
+    {"name": "Model 5",  "icon": "Icon5",  "type": "3P", "cc14": 4,  "cc22": None},
+    {"name": "Model 6",  "icon": "Icon6",  "type": "2P", "cc14": 5,  "cc22": None},
+    {"name": "Model 7",  "icon": "Icon7",  "type": "3P", "cc14": 6,  "cc22": None},
+    {"name": "Model 8",  "icon": "Icon8",  "type": "2P", "cc14": 7,  "cc22": None},
+    {"name": "Model 9",  "icon": "Icon9",  "type": "3P", "cc14": 10, "cc22": None},
+    {"name": "Model 10", "icon": "Icon10", "type": "2P", "cc14": 9,  "cc22": None},
+    {"name": "Model 11", "icon": "Icon11", "type": "AC", "cc14": 8,  "cc22": 0},
+    {"name": "Model 12", "icon": "Icon12", "type": "AC", "cc14": 8,  "cc22": 2},
+    {"name": "Model 13", "icon": "Icon13", "type": "AC", "cc14": 8,  "cc22": 4},
 ]
+
+DEFAULT_SETTINGS: Dict[str, Any] = {
+    "has_strapbox": False,
+    "preferred_midi_out": "",
+    "preferred_midi_in": "",
+}
+
+
+def load_or_init_models() -> None:
+    """
+    Loads editable model names and icon keys from data/models.json.
+    Creates the file with generic defaults if missing, keeping MIDI IDs fixed in code.
+    """
+    ensure_directories()
+    if not os.path.exists(MODELS_FILE):
+        default_export = [
+            {"id": idx, "name": m["name"], "icon": m["icon"]}
+            for idx, m in enumerate(GUITAR_MODELS_13)
+        ]
+        try:
+            with open(MODELS_FILE, "w", encoding="utf-8") as f:
+                json.dump(default_export, f, indent=2, ensure_ascii=False)
+        except Exception as err:
+            print(f"[Core] Warning creating models.json: {err}")
+        return
+
+    try:
+        with open(MODELS_FILE, "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+        if isinstance(loaded, list):
+            for pos, entry in enumerate(loaded):
+                if not isinstance(entry, dict):
+                    continue
+                idx = entry.get("id", pos)
+                if isinstance(idx, int) and 0 <= idx < len(GUITAR_MODELS_13):
+                    if isinstance(entry.get("name"), str) and entry["name"].strip():
+                        GUITAR_MODELS_13[idx]["name"] = entry["name"].strip()
+                    if isinstance(entry.get("icon"), str) and entry["icon"].strip():
+                        GUITAR_MODELS_13[idx]["icon"] = entry["icon"].strip()
+    except Exception as err:
+        print(f"[Core] Warning reading models.json: {err}")
+
+
+def load_settings() -> Dict[str, Any]:
+    """Loads persistent UI/hardware settings from data/settings.json."""
+    settings = dict(DEFAULT_SETTINGS)
+    if os.path.exists(SETTINGS_FILE):
+        try:
+            with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                settings.update(loaded)
+        except Exception as err:
+            print(f"[Core] Warning reading settings.json: {err}")
+    return settings
+
+
+def save_settings(settings: Dict[str, Any]) -> bool:
+    """Saves persistent UI/hardware settings to data/settings.json."""
+    ensure_directories()
+    try:
+        with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
+            json.dump(settings, f, indent=2, ensure_ascii=False)
+        return True
+    except Exception as err:
+        print(f"[Core] Warning saving settings.json: {err}")
+        return False
+
+
+def sanitize_ascii_name(raw_name: str, max_len: int = 18, fallback: str = "EMPTY") -> str:
+    """Normalizes accented text and keeps only printable 7-bit ASCII characters."""
+    normalized = unicodedata.normalize("NFKD", str(raw_name))
+    ascii_only = "".join(ch for ch in normalized if 0x20 <= ord(ch) <= 0x7E)
+    cleaned = ascii_only.strip()[:max_len]
+    return cleaned if cleaned else fallback
+
+
+load_or_init_models()
 
 TUNINGS: List[str] = [
     "Standard", "Custom", "Bass", "Drop D", "Double Drop D",
@@ -172,7 +262,7 @@ def cents_to_q123(cents: int) -> int:
     """
     Converts musical cents to DSP Q1.23 fixed-point format.
     Strictly uses math.ceil() followed by clearing bits 0 and 1 (& ~0b11),
-    matching the ATG firmware implementation.
+    matching the Antares ATG firmware implementation.
     Clamps positive cents to 1199 to prevent 24-bit container overflow (ratio 2.0 = 2^24).
     """
     if cents == 0:
@@ -226,7 +316,9 @@ def encode_atg_name_canonical(buffer: bytearray, name_str: str) -> int:
     Preserves hardware bits 6..3 of byte 65, writes 144 bits across 7-bit containers,
     and returns the weighted sum for checksum adjustment.
     """
-    padded = name_str[:18].ljust(18, " ")
+    normalized = unicodedata.normalize("NFKD", str(name_str))
+    ascii_clean = "".join(c for c in normalized if 0x20 <= ord(c) <= 0x7E)
+    padded = ascii_clean[:18].ljust(18, " ")
     raw_ascii = [ord(c) & 0x7F for c in padded]
 
     # Clean destination name bitstream region (bytes 65..85)
@@ -274,7 +366,7 @@ def encode_matrix_q123(
 # ==============================================================================
 def build_sysex_preset_packet(slot_idx: int, patch_dict: Dict[str, Any]) -> bytes:
     """
-    Builds the 169-byte SysEx preset packet for ATG/ ATG hardware.
+    Builds the 169-byte SysEx preset packet for ATG hardware.
     Computes exact Base-128 checksum and packs parameters into the continuous 7-bit stream.
     """
     packet = bytearray(BLANK_SYSEX_TEMPLATE)
@@ -432,7 +524,7 @@ def read_bits_from_stream(buffer: bytes, start_byte: int, start_bit: int, num_bi
 
 def unpack_sysex_preset_packet(raw_sysex: bytes) -> Dict[str, Any]:
     """
-    Desempacota a resposta SysEx de 114 bytes validada a 100% no hardware Peavey AT-200.
+    Desempacota a resposta SysEx de 114 bytes validada a 100% no hardware
     """
     # Isola os 107 bytes de payload após F0 00 01 26 xx 1F
     if raw_sysex.startswith(b"\xF0\x00\x01\x26"):

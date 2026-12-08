@@ -1,0 +1,15 @@
+[
+  { "id": 0,  "name": "Modern Humbucker",     "icon": "ModHB" },
+  { "id": 1,  "name": "Vintage Humbucker",    "icon": "VinHB" },
+  { "id": 2,  "name": "Mini Humbucker",       "icon": "MiniHB" },
+  { "id": 3,  "name": "Soapbar",              "icon": "SBar" },
+  { "id": 4,  "name": "Custom HSH",           "icon": "CstHSH" },
+  { "id": 5,  "name": "Twin Single Coil",     "icon": "NasSC" },
+  { "id": 6,  "name": "Triple Single Coil",   "icon": "CalSC" },
+  { "id": 7,  "name": "Lipstick Single Coil", "icon": "LStick" },
+  { "id": 8,  "name": "Modern HSH",           "icon": "JPHSH" },
+  { "id": 9,  "name": "Electric Bass",        "icon": "Bass" },
+  { "id": 10, "name": "Acoustic Fingerstyle", "icon": "FSt" },
+  { "id": 11, "name": "Acoustic Orchestra",   "icon": "OM" },
+  { "id": 12, "name": "Acoustic Dreadnought", "icon": "Drn" }
+]
