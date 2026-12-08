@@ -46,6 +46,11 @@ jobs:
           pip install -r requirements.txt
           pip install --upgrade pyinstaller
 
+      - name: Fix pyserial for glibc >= 2.42 (Linux 31250 MIDI baudrate)
+        if: runner.os == 'Linux'
+        run: |
+          pip install --force-reinstall --no-deps "git+https://github.com/pyserial/pyserial.git@70d1886"
+
       - name: Build with PyInstaller
         run: |
           pyinstaller --clean --noconfirm ATGMaster.spec
